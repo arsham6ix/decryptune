@@ -121,9 +121,11 @@ class DecrypTune:
         - classic: rewrite a fragmented (fMP4) result as a regular MP4 —
                  real sample tables (stts/stsc/stsz/stco), one mdat, no moof/
                  sidx/mvex; durations and edit lists are fixed. Audio data is
-                 copied, never re-encoded. A file without fragments passes
-                 through unchanged. Raises error 15 when the layout cannot be
-                 expressed as a classic MP4.
+                 copied, never re-encoded. The CDN's DASH-flavoured header is
+                 also cleaned: ftyp brands become M4A, the ID32 packager meta is
+                 dropped, an over-long edit list is clipped. A file without
+                 fragments passes through unchanged. Raises error 15 when the
+                 layout cannot be expressed as a classic MP4.
 
         Returns None when out is a path, bytes when out is None.
         All parameters are keyword-only.

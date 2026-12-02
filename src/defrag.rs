@@ -245,7 +245,9 @@ pub(crate) fn defragment(data: &[u8]) -> Result<Option<Vec<u8>>, Err> {
                         }
                         if flags & 0x2 != 0 { q += 4; }  // sample_description_index — unused
                         if flags & 0x8 != 0 { dur = be32(data, q, sub.end)?; q += 4; }
-                        if flags & 0x10 != 0 { size = be32(data, q, sub.end)?; q += 4; }
+                        // 0x10 is the LAST tfhd field this parser reads — no q advance
+                        // (a trailing q += 4 here was dead and tripped unused_assignments)
+                        if flags & 0x10 != 0 { size = be32(data, q, sub.end)?; }
                     }
                     b"trun" => {
                         let flags: u32 = be32(data, sub.content_start, sub.end)? & 0xFFFFFF;

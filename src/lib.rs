@@ -5,6 +5,7 @@ mod error;
 mod input;
 mod jpeg;
 mod meta;
+mod polish;
 mod process;
 
 use pyo3::exceptions::PyException;
@@ -100,6 +101,18 @@ fn wipe_key(key: &mut Option<[u8; 16]>) {
     if let Some(k) = key.as_mut() {
         for b in k.iter_mut() { unsafe { std::ptr::write_volatile(b, 0u8); } }
     }
+}
+
+// the classic tail shared by all four output paths: rewrite fragments into real
+// sample tables, then clean the CDN's DASH-flavoured header (ftyp brands, the
+// ID32 packager fingerprint, an edit list past the end of the media). Polish is
+// a no-op on any layout it does not fully model and never touches audio bytes.
+fn classic_tail(buf: Vec<u8>) -> Result<Vec<u8>, Err> {
+    let buf: Vec<u8> = match defrag::defragment(&buf)? { Some(v) => v, None => buf };
+    Ok(match polish::polish(&buf) {
+        Some((out, _report)) => out,
+        None => buf
+    })
 }
 
 // pass 1, shared by proc/aproc: load input, guard kid, measure the exact
@@ -278,7 +291,7 @@ fn proc<'py>(
                 wipe_key(&mut key);
                 check_strict(&fragments, guarded)?;
                 if classic {
-                    buf = match defrag::defragment(&buf)? { Some(v) => v, None => buf };
+                    buf = classic_tail(buf)?;
                 }
                 write_atomic(&p, &buf)?;
                 Ok(())
@@ -295,7 +308,7 @@ fn proc<'py>(
                     let fragments: Vec<process::FragmentStat> =
                         process::build(data.bytes(), key.as_ref(), strict, core_meta.as_ref(), &mut buf)?;
                     wipe_key(&mut key);
-                    let classic_buf: Vec<u8> = match defrag::defragment(&buf)? { Some(v) => v, None => buf };
+                    let classic_buf: Vec<u8> = classic_tail(buf)?;
                     Ok((classic_buf, fragments))
                 },
             )?;
@@ -367,7 +380,7 @@ fn aproc<'py>(
                     wipe_key(&mut key);
                     check_strict(&fragments, guarded)?;
                     if classic {
-                        buf = match defrag::defragment(&buf)? { Some(v) => v, None => buf };
+                        buf = classic_tail(buf)?;
                     }
                     write_atomic(&p, &buf)?;
                     Ok(())
@@ -384,7 +397,7 @@ fn aproc<'py>(
                         let fragments: Vec<process::FragmentStat> =
                             process::build(data.bytes(), key.as_ref(), strict, core_meta.as_ref(), &mut buf)?;
                         wipe_key(&mut key);
-                        let classic_buf: Vec<u8> = match defrag::defragment(&buf)? { Some(v) => v, None => buf };
+                        let classic_buf: Vec<u8> = classic_tail(buf)?;
                         Ok((classic_buf, fragments))
                     },
                 ).await.map_err(join_err)??;

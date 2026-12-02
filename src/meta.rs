@@ -138,13 +138,12 @@ fn hdlr_box() -> Vec<u8> {
 }
 
 // metadata is written from scratch: any pre-existing ilst is wiped and rebuilt
-// solely from the caller's TuneMeta (deterministic, no merging); the fresh
-// udta/meta/ilst subtree goes first in moov — any pre-existing udta (with its
-// ilst) is removed entirely. The whole moov is appended to the writer in one
-// shot (no intermediate content buffer).
+// solely from the caller's TuneMeta (deterministic, no merging); any pre-existing
+// udta (with its ilst) is removed entirely and the fresh udta/meta/ilst subtree
+// goes LAST in moov. The whole moov is appended to the writer in one shot (no
+// intermediate content buffer).
 pub(crate) fn append_moov_with_meta(out: &mut Writer<'_>, children: &[u8], meta: &CoreMeta) -> Result<(), Err> {
-    // every old udta goes — keeping any would both leak stale tags and shadow the
-    // fresh subtree for the Windows handler (it reads only the first udta/meta)
+    // every old udta goes — a surviving one would leak stale tags
     let top: Vec<Box> = parse(children, 0, children.len());
     if top.len() >= crate::boxes::MAX_BOXES {
         return Err(Err::InvalidMp4); // saturated parse: the udta map would be wrong
@@ -159,19 +158,80 @@ pub(crate) fn append_moov_with_meta(out: &mut Writer<'_>, children: &[u8], meta:
     let removed: usize = udta.iter().map(|(s, e)| e - s).sum();
 
     out.header(b"moov", 8 + 8 + meta_content + children.len() - removed);
-    // udta goes first in moov — the Windows MP4 handler reads only the first udta/meta subtree
-    out.header(b"udta", 8 + meta_content);
-    out.header(b"meta", meta_content);
-    out.put(&0u32.to_be_bytes());
-    out.put(&hdlr);
-    out.header(b"ilst", ilst.len());
-    out.put(&ilst);
-
+    // mvhd/trak first, udta LAST. Both Windows' property handler and ffmpeg read
+    // the LAST udta in moov (measured on two files differing only in this order:
+    // the stale tag won in both readers when it came last). Putting ours last
+    // means even an udta that parse() silently drops — it breaks out of the
+    // walk on the first malformed size — still cannot shadow our tags.
+    // No spec requires either order; mvhd-first is the conventional one.
     let mut pos: usize = 0;
     for (start, end) in &udta {
         out.put(&children[pos..*start]);
         pos = *end;
     }
     out.put(&children[pos..]);
+
+    out.header(b"udta", 8 + meta_content);
+    out.header(b"meta", meta_content);
+    out.put(&0u32.to_be_bytes());
+    out.put(&hdlr);
+    out.header(b"ilst", ilst.len());
+    out.put(&ilst);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boxes::{parse, Writer};
+
+    fn b(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        v.extend_from_slice(typ);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn meta() -> CoreMeta {
+        CoreMeta {
+            title: Some("T".into()), date: None, artists: Some(vec!["A".into()]),
+            isrc: None, track: None, track_total: None, disc: None, disc_total: None,
+            album: None, genre: None, lyrics: None, composer: None,
+            cover: None, cover_ready: None
+        }
+    }
+
+    // moov children: a stale udta, mvhd, trak — our fresh udta must land LAST,
+    // because both Windows and ffmpeg read the LAST udta in moov (measured on
+    // two files differing only in order). Ours first would be the losing slot.
+    #[test]
+    fn fresh_udta_is_written_last_in_moov() {
+        let mut children: Vec<u8> = Vec::new();
+        children.extend_from_slice(&b(b"udta", &b(b"meta", &[0u8; 12]))); // stale tags
+        children.extend_from_slice(&b(b"mvhd", &[0u8; 100]));
+        children.extend_from_slice(&b(b"trak", &[0u8; 40]));
+
+        let m: CoreMeta = meta();
+        let mut out: Vec<u8> = vec![0u8; 4096];
+        let mut w: Writer<'_> = Writer::Buf { buf: &mut out, pos: 0 };
+        append_moov_with_meta(&mut w, &children, &m).expect("append");
+        let n: usize = w.len();
+
+        let top: Vec<Box> = parse(&out[..n], 0, n);
+        assert_eq!(top.len(), 1);
+        assert!(top[0].is(b"moov"));
+
+        let kids: Vec<[u8; 4]> = parse(&out[..n], top[0].content_start, top[0].end)
+            .iter().map(|k| k.typ).collect();
+        let names: Vec<String> = kids.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
+
+        assert_eq!(names.iter().filter(|s| *s == "udta").count(), 1,
+                   "the stale udta must be removed, got {names:?}");
+        assert_eq!(names.last().map(|s| s.as_str()), Some("udta"),
+                   "our udta must be the LAST child of moov, got {names:?}");
+        assert!(names.iter().position(|s| s == "mvhd").unwrap()
+                < names.iter().position(|s| s == "udta").unwrap(),
+                "mvhd must precede udta, got {names:?}");
+    }
 }

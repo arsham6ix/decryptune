@@ -33,7 +33,9 @@ sp.proc(
     strict=True,                 # raise (code 8, per-fragment chi² evidence) when a fragment
                                  # decrypts to statistical noise — a wrong/fake key
     classic=True                 # rewrite a fragmented (fMP4) result as a regular MP4 —
-)                                # real sample tables, one mdat; audio is copied, not re-encoded
+)                                # real tables, one mdat; audio copied, never re-encoded;
+                                 # the DASH header (ftyp brands, ID32, over-long elst) is
+                                 # cleaned up too. A non-fragmented file passes through.
 
 # async twin — same options, same result:
 out_bytes = await sp.aproc(...)

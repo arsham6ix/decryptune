@@ -433,6 +433,35 @@ def test_classic_passthrough_on_classic_input(sp):
     assert sp.proc(input=classic) == sp.proc(input=classic, classic=True)
 
 
+def test_classic_polishes_the_shaka_header(sp):
+    """A CDN-style header (ftyp mp41 + dash/cmfc, a moov-level ID32 meta) comes
+    back as a clean M4A after classic=True — brands rewritten, the packager
+    fingerprint gone, and the audio bytes untouched."""
+    data, plain = build_classic_source()
+    ftyp = find(data, b"ftyp")[0]
+    moov = find(data, b"moov")[0]
+    # swap in the CDN's brand claim, and plant an ID32 packager meta inside moov
+    dirty_ftyp = box(b"ftyp", b"mp41" + u32(0) + b"iso8" + b"isom" + b"mp41" + b"dash" + b"cmfc")
+    id32 = box(b"meta", u32(0) + full_box(b"hdlr", 0, 0, u32(0) + b"ID32" + bytes(8)) + box(b"ID32", b"shaka"))
+    msize = moov[2]
+    grown = msize + len(id32)  # id32 goes INSIDE moov; the ftyp swap is outside
+    dirty_moov = (u32(grown) + data[moov[1] + 4:moov[1] + 8] + data[moov[1] + 8:moov[1] + msize] + id32)
+    dirty = (data[:ftyp[1]] + dirty_ftyp + data[ftyp[1] + ftyp[2]:moov[1]] + dirty_moov +
+             data[moov[1] + msize:])
+    out = sp.proc(input=dirty, key=KEY_HEX, strict=True, classic=True)
+
+    f2 = find(out, b"ftyp")[0]
+    assert out[f2[1] + 8:f2[1] + 12] == b"M4A ", "major brand must be M4A"
+    assert b"dash" not in out and b"cmfc" not in out, "the DASH/CMAF claims must be gone"
+    assert b"ID32" not in out, "the packager fingerprint must be dropped"
+    mdat = find(out, b"mdat")[0]
+    assert out[mdat[1] + 8:mdat[1] + mdat[2]] == b"".join(plain) * 2
+
+    # a second pass is stable: the header is already clean, so nothing changes
+    again = sp.proc(input=out, key=KEY_HEX, classic=True)
+    assert again[f2[1] + 8:f2[1] + 12] == b"M4A "
+
+
 def test_classic_aproc_parity(sp):
     data, _ = build_classic_source()
     out = asyncio.run(sp.aproc(input=data, key=KEY_HEX, classic=True))
@@ -980,11 +1009,15 @@ def test_aproc_cancel_return(sp, sample):
 
 # ---- metadata ---------------------------------------------------------------
 
-def test_udta_first(sp, tagged):
-    # Windows' MP4 property handler reads the FIRST udta/meta subtree
+def test_udta_last(sp, tagged):
+    # both Windows' MP4 property handler and ffmpeg read the LAST udta in moov
+    # (measured on two files differing only in order — ours first lost to a
+    # stale tag). The fresh subtree must therefore be the final moov child.
     moov = find(tagged, b"moov")[0]
-    assert tagged[moov[1] + 12:moov[1] + 16] == b"udta"
-
+    kids = find_boxes(tagged, moov[1] + 8, moov[1] + moov[2], b"udta")
+    assert kids, "the fresh udta must exist"
+    last, size = kids[-1]
+    assert last + size == moov[1] + moov[2], "our udta must be the LAST child of moov"
 
 def test_metadata_items(tagged):
     items = ilst_items(tagged)
