@@ -135,7 +135,8 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
 
     // ---- rebuild moov children ----
     let mut new_children: Vec<u8> = Vec::with_capacity(moov.end - moov.start);
-    let mut total_movie: u64 = 0; // max trak duration in the movie clock
+    let mut trak_movies: Vec<u64> = Vec::new(); // each trak's own length, movie clock
+    let mut total_movie: u64 = 0;              // the longest one — the movie length
     for b in &children {
         // packager fingerprint: only the ID32 handler's meta is dropped
         if b.is(b"meta") && meta_is_id32(data, b) {
@@ -182,6 +183,7 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
             }
             write_header(&mut new_children, b"trak", new_trak.len());
             new_children.extend_from_slice(&new_trak);
+            trak_movies.push(trak_movie);
             total_movie = total_movie.max(trak_movie);
             continue;
         }
@@ -209,7 +211,7 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
                 let mut body: Vec<u8> = moov_box.clone();
                 if shift != 0 {
                     // sample offsets point into mdat, which moved by `shift`
-                    adjust_offsets(&mut body, shift, mdat.content_start)?;
+                    adjust_offsets(&mut body, shift, mdat.start)?;
                 }
                 out.extend_from_slice(&body);
             }
@@ -224,7 +226,7 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
     // in place (values only — every header keeps its size). tkhd lives inside
     // trak, so this walks the assembled tree instead of the child list.
     if report.elst && total_movie > 0 {
-        patch_durations(&mut out, total_movie)?;
+        patch_durations(&mut out, &trak_movies, total_movie)?;
     }
     Some((out, report))
 }
@@ -261,7 +263,10 @@ fn fix_elst_body(body: &mut [u8], media_ts: u32, media_dur: u64, movie_ts: u32) 
     if media_time < 0 || seg == 0 { return Some(false) }
     let start_movie: u64 = to_movie(media_time as u64);
     let media_movie: u64 = to_movie(media_dur);
-    if seg + start_movie <= media_movie { return Some(false) }
+    // 64-bit addition wraps: a u64::MAX segment_duration plus any start would
+    // pass this comparison and leave the edit list running past the media.
+    // Compare as `seg <= limit` instead — no overflow is possible.
+    if media_movie >= start_movie && seg <= media_movie - start_movie { return Some(false) }
 
     // clip to what the media actually holds, expressed in the movie clock
     let fixed: u64 = media_movie.saturating_sub(start_movie);
@@ -286,17 +291,23 @@ fn elst_movie_duration(body: &[u8], media_ts: u32, movie_ts: u32) -> Option<u64>
     }
 }
 
-// mvhd (a moov child) and every trak's tkhd must report the corrected total
-fn patch_durations(out: &mut [u8], value: u64) -> Option<()> {
+// mvhd must report the longest track (the movie length) and every tkhd its OWN
+// track length. Writing one shared value into all of them shortened every
+// shorter track to the longest one — measured on a two-track file: a 1000-tick
+// audio tkhd became 500, matching the short subtitle track.
+fn patch_durations(out: &mut [u8], per_trak: &[u64], movie: u64) -> Option<()> {
     let top: Vec<Box> = parse(out, 0, out.len());
     let moov: Box = *top.iter().find(|b| b.is(b"moov"))?;
+    let mut trak_idx: usize = 0;
     for b in parse(out, moov.content_start, moov.end) {
         if b.is(b"mvhd") {
-            patch_one(out, &b, 16, 24, value)?;
+            patch_one(out, &b, 16, 24, movie)?;
         } else if b.is(b"trak") {
+            let own: u64 = per_trak.get(trak_idx).copied().unwrap_or(movie);
+            trak_idx += 1;
             for t in parse(out, b.content_start, b.end) {
                 if t.is(b"tkhd") {
-                    patch_one(out, &t, 20, 28, value)?;
+                    patch_one(out, &t, 20, 28, own)?;
                 }
             }
         }
@@ -307,6 +318,11 @@ fn patch_durations(out: &mut [u8], value: u64) -> Option<()> {
 fn patch_one(out: &mut [u8], b: &Box, off_v0: usize, off_v1: usize, value: u64) -> Option<()> {
     let payload: &[u8] = &out[b.content_start..b.end];
     let (off, wide): (usize, bool) = duration_offset(payload, off_v0, off_v1)?;
+    let width: usize = if wide { 8 } else { 4 };
+    // the duration must FIT inside this box: a truncated mvhd/tkhd would
+    // otherwise be written into the following sibling's header (a 12-byte
+    // tkhd payload was enough to corrupt the next box on real input)
+    if off + width > payload.len() { return None }
     let abs: usize = b.content_start + off;
     let ok: bool = if wide {
         write_u64(out, abs, value)
@@ -318,11 +334,11 @@ fn patch_one(out: &mut [u8], b: &Box, off_v0: usize, off_v1: usize, value: u64) 
 
 // stco/co64 hold absolute file offsets. `body` is the rebuilt moov box
 // (header + children), so offsets are found by walking it and patched in place.
-fn adjust_offsets(body: &mut [u8], shift: i64, mdat_payload: usize) -> Option<()> {
-    walk_offsets(body, header_len(body.len() - 8), body.len(), shift, mdat_payload, 0)
+fn adjust_offsets(body: &mut [u8], shift: i64, mdat_start: usize) -> Option<()> {
+    walk_offsets(body, header_len(body.len() - 8), body.len(), shift, mdat_start, 0)
 }
 
-fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_payload: usize, depth: usize) -> Option<()> {
+fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_start: usize, depth: usize) -> Option<()> {
     if depth > MAX_TREE_DEPTH || lo > hi || hi > buf.len() { return None }
     // collect first: parsing borrows `buf` while the body needs it mutable
     let boxes: Vec<Box> = parse(buf, lo, hi);
@@ -334,8 +350,11 @@ fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_payload: 
                 for i in 0..count {
                     let at: usize = b.content_start + 8 + i * 4;
                     let old: u32 = read_u32(buf, at)?;
-                    // a chunk offset below the mdat payload cannot be ours to move
-                    if (old as usize) < mdat_payload { return None }
+                    // a chunk offset before the mdat BOX cannot be sample data.
+                    // The bound is the box start, not the payload: a legal offset
+                    // may land on the mdat header itself (measured — comparing
+                    // against content_start rejected valid files outright).
+                    if (old as usize) < mdat_start { return None }
                     let new: i64 = old as i64 + shift;
                     if new < 0 || new > u32::MAX as i64 { return None }
                     if !write_u32(buf, at, new as u32) { return None }
@@ -347,18 +366,18 @@ fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_payload: 
                 for i in 0..count {
                     let at: usize = b.content_start + 8 + i * 8;
                     let old: u64 = u64::from_be_bytes(buf.get(at..at + 8)?.try_into().ok()?);
-                    if old < mdat_payload as u64 { return None }
+                    if old < mdat_start as u64 { return None }
                     let new: i64 = old as i64 + shift;
                     if new < 0 { return None }
                     if !write_u64(buf, at, new as u64) { return None }
                 }
             }
             b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" | b"dinf" => {
-                walk_offsets(buf, b.content_start, b.end, shift, mdat_payload, depth + 1)?;
+                walk_offsets(buf, b.content_start, b.end, shift, mdat_start, depth + 1)?;
             }
             // meta is a fullbox — children start 4 bytes in
             b"meta" => {
-                walk_offsets(buf, b.content_start + 4, b.end, shift, mdat_payload, depth + 1)?;
+                walk_offsets(buf, b.content_start + 4, b.end, shift, mdat_start, depth + 1)?;
             }
             _ => {}
         }
@@ -636,6 +655,87 @@ mod tests {
         reordered.extend_from_slice(&src[moov.start..moov.end]);
         src = reordered;
         assert!(polish(&src).is_none(), "a layout we do not model must pass through");
+    }
+
+    // a u64::MAX segment_duration must still be clipped — `seg + start`
+    // wrapped and the over-long edit list survived
+    #[test]
+    fn huge_segment_duration_still_clipped() {
+        let mut body: Vec<u8> = {
+            let mut p: Vec<u8> = vec![1u8];
+            p.extend_from_slice(&[0u8; 3]);
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&u64::MAX.to_be_bytes());
+            p.extend_from_slice(&1000i64.to_be_bytes());
+            p.extend_from_slice(&0x00010000u32.to_be_bytes());
+            p
+        };
+        let changed: bool = fix_elst_body(&mut body, 44100, 8192, 1000).expect("body");
+        assert!(changed, "a u64::MAX segment must be clipped, not left alone");
+        let seg: u64 = u64::from_be_bytes(body[8..16].try_into().unwrap());
+        // media_movie = 8192 * 1000/44100 = 185, start_movie = 1000 * 1000/44100 = 22
+        assert_eq!(seg, 163, "clipped to media_movie - start_movie");
+    }
+
+    // a truncated tkhd (12-byte payload, v0 duration needs 20) must not have
+    // its duration written at all — the write would land in the next box
+    #[test]
+    fn truncated_tkhd_is_not_patched() {
+        assert!(patch_one(&mut [0u8; 32], &Box { typ: *b"tkhd", start: 0, content_start: 8, end: 20 },
+                          20, 28, 185).is_none());
+        // and a well-formed one still is
+        let mut buf: Vec<u8> = vec![0u8; 64];
+        buf[8] = 0; // version 0
+        assert!(patch_one(&mut buf, &Box { typ: *b"tkhd", start: 0, content_start: 8, end: 48 },
+                          20, 28, 185).is_some());
+        assert_eq!(u32::from_be_bytes(buf[28..32].try_into().unwrap()), 185);
+    }
+
+    // every tkhd must keep ITS OWN length; mvhd gets the longest one. Writing
+    // one shared (max) value shortened a 1000-tick audio track to a 500-tick
+    // subtitle track's length on a two-track file.
+    #[test]
+    fn each_tkhd_keeps_its_own_duration() {
+        let mut buf: Vec<u8> = {
+            let mv = mvhd(1000, 500);
+            let t1 = box_bytes(b"trak", &{
+                let mut p: Vec<u8> = vec![0u8; 4];
+                p.extend_from_slice(&[0; 8]);
+                p.extend_from_slice(&[0; 8]);
+                p.extend_from_slice(&1000u32.to_be_bytes());
+                p.extend_from_slice(&[0u8; 60]);
+                box_bytes(b"tkhd", &p)
+            });
+            let t2 = box_bytes(b"trak", &{
+                let mut p: Vec<u8> = vec![0u8; 4];
+                p.extend_from_slice(&[0; 8]);
+                p.extend_from_slice(&[0; 8]);
+                p.extend_from_slice(&500u32.to_be_bytes());
+                p.extend_from_slice(&[0u8; 60]);
+                box_bytes(b"tkhd", &p)
+            });
+            let mut moov_p: Vec<u8> = Vec::new();
+            moov_p.extend_from_slice(&mv);
+            moov_p.extend_from_slice(&t1);
+            moov_p.extend_from_slice(&t2);
+            box_bytes(b"moov", &moov_p)
+        };
+        patch_durations(&mut buf, &[185, 500], 500).expect("patch");
+
+        let top: Vec<Box> = parse(&buf, 0, buf.len());
+        let moov: Box = *top.iter().find(|b| b.is(b"moov")).unwrap();
+        let mut tkhd_durs: Vec<u32> = Vec::new();
+        let mut mvhd_dur: u32 = 0;
+        for b in parse(&buf, moov.content_start, moov.end) {
+            if b.is(b"mvhd") { mvhd_dur = read_u32(&buf, b.content_start + 16).unwrap(); }
+            if b.is(b"trak") {
+                for t in parse(&buf, b.content_start, b.end) {
+                    if t.is(b"tkhd") { tkhd_durs.push(read_u32(&buf, t.content_start + 20).unwrap()); }
+                }
+            }
+        }
+        assert_eq!(tkhd_durs, vec![185, 500], "each tkhd keeps its own length");
+        assert_eq!(mvhd_dur, 500, "mvhd reports the longest track");
     }
 
     #[test]
