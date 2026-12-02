@@ -433,7 +433,7 @@ def test_classic_passthrough_on_classic_input(sp):
     assert sp.proc(input=classic) == sp.proc(input=classic, classic=True)
 
 
-def test_classic_polishes_the_shaka_header(sp):
+def test_classic_polishes_the_dash_header(sp):
     """A CDN-style header (ftyp mp41 + dash/cmfc, a moov-level ID32 meta) comes
     back as a clean M4A after classic=True — brands rewritten, the packager
     fingerprint gone, and the audio bytes untouched."""
@@ -442,7 +442,7 @@ def test_classic_polishes_the_shaka_header(sp):
     moov = find(data, b"moov")[0]
     # swap in the CDN's brand claim, and plant an ID32 packager meta inside moov
     dirty_ftyp = box(b"ftyp", b"mp41" + u32(0) + b"iso8" + b"isom" + b"mp41" + b"dash" + b"cmfc")
-    id32 = box(b"meta", u32(0) + full_box(b"hdlr", 0, 0, u32(0) + b"ID32" + bytes(8)) + box(b"ID32", b"shaka"))
+    id32 = box(b"meta", u32(0) + full_box(b"hdlr", 0, 0, u32(0) + b"ID32" + bytes(8)) + box(b"ID32", b"pack"))
     msize = moov[2]
     grown = msize + len(id32)  # id32 goes INSIDE moov; the ftyp swap is outside
     dirty_moov = (u32(grown) + data[moov[1] + 4:moov[1] + 8] + data[moov[1] + 8:moov[1] + msize] + id32)

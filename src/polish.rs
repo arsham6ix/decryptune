@@ -474,7 +474,7 @@ mod tests {
                 p.extend_from_slice(&[0u8; 8]);
                 box_bytes(b"hdlr", &p)
             };
-            let id32: Vec<u8> = box_bytes(b"ID32", b"shaka");
+            let id32: Vec<u8> = box_bytes(b"ID32", b"pack");
             let mut meta_p: Vec<u8> = vec![0u8; 4];
             meta_p.extend_from_slice(&hdlr);
             meta_p.extend_from_slice(&id32);
