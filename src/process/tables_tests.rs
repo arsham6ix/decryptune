@@ -315,4 +315,79 @@ mod tests {
         patch_sidx(&mut out, &[-30], &[(0, vec![8usize])]);
         assert_eq!(u32::from_be_bytes(out[8..12].try_into().unwrap()), 0x8000_0000 | 500);
     }
+
+    // ---- truncations that stop mid-entry ---------------------------------
+    #[test]
+    fn senc_entry_header_past_the_end_is_none() {
+        // count 1, IV present, but the subsample COUNT word is cut off
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&[1u8; 8]);
+        let b: Vec<u8> = full(0, 0x2, &payload);
+        // end sits one byte into the subsample count field
+        assert_eq!(parse_senc(&b, 0, b.len() - 1), None);
+    }
+
+    #[test]
+    fn tfhd_size_word_past_the_box_is_none() {
+        // flags 0x10 promises the size but only two of its four bytes exist
+        let b: Vec<u8> = full(0, 0x10, &{
+            let mut p: Vec<u8> = Vec::new();
+            p.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+            p.extend_from_slice(&[0u8; 2]);           // half a size word
+            p
+        });
+        assert_eq!(parse_tfhd(&b, 0, b.len()), None);
+    }
+
+    // a trun with first_sample_flags (0x4) must skip that word before the sizes
+    #[test]
+    fn trun_sizes_skip_first_sample_flags() {
+        let flags: u32 = 0x4 | 0x200;
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&0xDEAD_BEEFu32.to_be_bytes()); // first_sample_flags
+        payload.extend_from_slice(&42u32.to_be_bytes());          // the real size
+        let b: Vec<u8> = full(0, flags, &payload);
+        assert_eq!(parse_trun_sizes(&b, 0, b.len(), None), vec![42],
+                   "the flags word must not be read as a size");
+    }
+
+    // a trun declaring sizes but with NO optional-field stride falls back to the
+    // default fill (the `flags & 0x200 == 0 || stride == 0` arm)
+    #[test]
+    fn trun_sizes_with_no_stride_falls_back() {
+        // flags 0 and a count of 2: no per-entry table at all
+        let b: Vec<u8> = full(0, 0, &{
+            let mut p: Vec<u8> = Vec::new();
+            p.extend_from_slice(&2u32.to_be_bytes());
+            p.extend_from_slice(&[0u8; 8]);
+            p
+        });
+        assert_eq!(parse_trun_sizes(&b, 0, b.len(), Some(7)), vec![7, 7]);
+    }
+
+    // a box that ends mid-entry is clamped to the entries it can actually hold
+    #[test]
+    fn trun_sizes_entry_past_the_box_is_dropped() {
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        payload.extend_from_slice(&11u32.to_be_bytes());
+        payload.extend_from_slice(&22u32.to_be_bytes());
+        payload.extend_from_slice(&33u32.to_be_bytes());
+        let b: Vec<u8> = full(0, 0x200, &payload);
+        // end one byte early: the third word is unreadable, so the count clamps to 2
+        assert_eq!(parse_trun_sizes(&b, 0, b.len() - 1, None), vec![11, 22],
+                   "only the fully readable entries may appear");
+        // and the in-range read path returns the real values when nothing is cut
+        assert_eq!(parse_trun_sizes(&b, 0, b.len(), None), vec![11, 22, 33]);
+    }
+
+    // a sidx whose count word is cut off yields no words (the header grew from
+    // v0 to v1 and the guard covers both)
+    #[test]
+    fn sidx_written_short_of_its_header_is_empty() {
+        let (data, b) = boxed(b"sidx", &[0u8; 4]);
+        assert!(sidx_words(&data, &b, 0).is_empty());
+    }
 }

@@ -211,8 +211,13 @@ mod tables;
 
 pub(crate) use chunk::{run_jobs};
 pub(crate) use crypt::{FragmentStat, Job, Plan, MAX_SAMPLES, MAX_TREE_DEPTH};
+#[cfg(test)] pub(crate) use crypt::{chi2, chi2_hist}; // the chi² shortcuts are tested directly
 pub(crate) use rebuild::{find_kid, has_chunk_offsets, rebuild_container, trex_defaults};
 
+
+#[cfg(test)]
+#[path = "walk_tests.rs"]
+mod walk_tests;
 
 use chunk::stage_mdat;
 use tables::{parse_senc, parse_tfhd, parse_trun_sizes, patch_sidx, patch_trun, sidx_words};

@@ -13,6 +13,14 @@ mod tests;
 #[path = "reject_tests.rs"]
 mod reject_tests;
 
+#[cfg(test)]
+#[path = "upsample_tests.rs"]
+mod upsample_tests;
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;
+
 const ZIGZAG: [usize; 64] = [
      0,  1,  8, 16,  9,  2,  3, 10,
     17, 24, 32, 25, 18, 11,  4,  5,

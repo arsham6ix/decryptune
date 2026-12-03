@@ -103,3 +103,10 @@ pub(super) fn ac_refine(comp_coef: &mut [i16], br: &mut BitReader<'_>, ac: &Huff
 }
 
 // ---- marker parsing helpers -------------------------------------------------
+
+// Scan-function unit tests: refinement, EOB runs and the band bounds are only
+// reachable through a two-pass progressive stream that no fixture carries, so
+// these drive the primitives directly with a hand-built bit stream.
+#[cfg(test)]
+#[path = "scan_unit_tests.rs"]
+mod scan_unit_tests;

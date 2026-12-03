@@ -1,8 +1,6 @@
-// defrag unit tests: every reject path must be reachable and provable.
-// The e2e suite only exercises a well-formed fragmented file, so the defensive
-// checks (duplicate moov, zero timescale, sample outside mdat, oversize run,
-// depth cap…) were never executed by any test. Each test below builds the
-// smallest input that trips exactly one guard.
+// defrag unit tests: every reject path must be reachable and provable. The e2e
+// suite only exercises a well-formed fragmented file, so each test below builds
+// the smallest input that trips exactly one defensive guard.
 
 #[cfg(test)]
 mod tests {

@@ -39,10 +39,16 @@ pub(super) fn stage_mdat(out: &mut Writer<'_>, data: &[u8], m: &Box, plan: Plan,
 // across fragments when there are many, within a fragment when one is huge
 // (histograms merge additively, so chi2 is identical to the serial pass)
 pub(crate) fn run_jobs(buf: &mut [u8], jobs: Vec<Job>, key: Option<&[u8; 16]>) -> Vec<FragmentStat> {
+    run_jobs_with(buf, jobs, key, MIN_PAR_BYTES)
+}
+
+// `min_par` is a parameter so a test can drive the parallel path without an
+// 8MB fixture; production always passes MIN_PAR_BYTES
+pub(super) fn run_jobs_with(buf: &mut [u8], jobs: Vec<Job>, key: Option<&[u8; 16]>, min_par: usize) -> Vec<FragmentStat> {
     if jobs.is_empty() { return Vec::new(); }
     let total: usize = jobs.iter().map(|j| j.range.len()).sum();
     let cores: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    if !key.is_some() || total < MIN_PAR_BYTES || cores == 1 {
+    if !key.is_some() || total < min_par || cores == 1 {
         return jobs.iter().map(|job| decrypt_job(&mut buf[job.range.clone()], job, key)).collect();
     }
 
@@ -62,9 +68,7 @@ pub(crate) fn run_jobs(buf: &mut [u8], jobs: Vec<Job>, key: Option<&[u8; 16]>) -
                 let mut i: usize = 0;
                 while i < group.len() {
                     let j: usize = group[i].job;
-                    let first_start: usize = group[i].start;
                     let mut acc: [u64; 256] = [0u64; 256];
-                    let mut complete: bool = false;
                     while i < group.len() && group[i].job == j {
                         let c: &Chunk<'_> = &group[i];
                         if let Some(h) = run_chunk(unsafe {
@@ -72,15 +76,14 @@ pub(crate) fn run_jobs(buf: &mut [u8], jobs: Vec<Job>, key: Option<&[u8; 16]>) -
                         }, c, key) {
                             for (a, &o) in acc.iter_mut().zip(h.iter()) { *a += o; }
                         }
-                        complete = c.last;
                         i += 1;
                     }
-                    let bytes: usize = group[i - 1].start + group[i - 1].len - first_start;
-                    out.push((j, if complete {
-                        Verdict::Chi2(chi2_hist(&acc, bytes))
-                    } else {
-                        Verdict::Partial(acc.into())
-                    }));
+                    // ALWAYS a partial: a group holding the job's final chunk
+                    // still saw only its own span, and histogramming that
+                    // fraction once judged a whole fragment on two thirds of
+                    // its bytes. The main thread merges every group's
+                    // histogram and computes chi² exactly once per job.
+                    out.push((j, Verdict::Partial(acc.into())));
                 }
                 out
             }))
@@ -95,29 +98,22 @@ pub(crate) fn run_jobs(buf: &mut [u8], jobs: Vec<Job>, key: Option<&[u8; 16]>) -
     }).collect();
     for group in &folded {
         for (j, v) in group {
-            match v {
-                Verdict::Chi2(c) => stats[*j].chi2 = *c,
-                Verdict::Partial(h) => {
-                    if jobs[*j].judged {
-                        while partials.len() <= *j { partials.push(None); }
-                        match &mut partials[*j] {
-                            Some(acc) => for (a, &o) in acc.iter_mut().zip(h.iter()) { *a += o; },
-                            slot @ None => *slot = Some(*h.clone()),
-                        }
-                    }
+            let Verdict::Partial(h) = v;
+            if jobs[*j].judged {
+                while partials.len() <= *j { partials.push(None); }
+                match &mut partials[*j] {
+                    Some(acc) => for (a, &o) in acc.iter_mut().zip(h.iter()) { *a += o; },
+                    slot @ None => *slot = Some(**h),
                 }
             }
         }
     }
     for (j, job) in jobs.iter().enumerate() {
         if job.judged {
-            // NaN = no complete verdict landed in any worker (or the job's
-            // chunks split across workers — its partial was merged instead)
-            let chi2: f64 = if stats[j].chi2.is_nan() {
-                partials.get(j).and_then(|h| h.as_ref()).map_or(0.0, |h| chi2_hist(h, job.range.len()))
-            } else {
-                stats[j].chi2
-            };
+            // one chi² per fragment, computed from the merged totals — the same
+            // statistic the serial pass produces
+            let chi2: f64 = partials.get(j).and_then(|h| h.as_ref())
+                .map_or(0.0, |h| chi2_hist(h, job.range.len()));
             stats[j].chi2 = chi2;
             stats[j].corrupt = Some(chi2 < CHI2_CORRUPT_BELOW);
         }
@@ -146,11 +142,10 @@ pub(super) struct Chunk<'a> {
     default: Option<u32>
 }
 
-// a worker's folded result for one job: the final statistic when the job's
-// chunks all landed in this group, or a partial histogram to merge upstream
-// (only jobs split across group boundaries carry one — rare, hence boxed)
+// a worker's folded result for one job: the histogram of every chunk of that
+// job inside this worker's group. Always merged upstream — no group can see a
+// whole fragment unless the fragment was never split.
 enum Verdict {
-    Chi2(f64),
     Partial(std::boxed::Box<[u64; 256]>),
 }
 
@@ -254,3 +249,7 @@ pub(super) fn decrypt_job(buf: &mut [u8], job: &Job, key: Option<&[u8; 16]>) -> 
 #[cfg(test)]
 #[path = "chunk_tests.rs"]
 mod chunk_tests;
+
+#[cfg(test)]
+#[path = "chunk_par_tests.rs"]
+mod chunk_par_tests;

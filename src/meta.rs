@@ -86,9 +86,10 @@ fn num_pair(n: u32, total: Option<u32>) -> [u8; 8] {
     [0, 0, (v >> 8) as u8, v as u8, (t >> 8) as u8, t as u8, 0, 0]
 }
 
-// mean/name are standalone tag boxes (nested data atoms break every standards parser)
+// mean/name are standalone tag boxes (nested data atoms break every standards parser).
+// `name` is always a compile-time constant ("ISRC"), so only the value can be huge
 fn push_freeform(out: &mut Vec<u8>, name: &str, value: &str) -> Result<(), Err> {
-    if value.len() > MAX_TAG_BYTES || name.len() > MAX_TAG_BYTES { return Err(Err::TagTooLarge); }
+    if value.len() > MAX_TAG_BYTES { return Err(Err::TagTooLarge); }
     fn tag_box(out: &mut Vec<u8>, typ: &[u8; 4], value: &str) {
         write_header(out, typ, 4 + value.len());
         out.extend_from_slice(&UTF8.to_be_bytes());

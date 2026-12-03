@@ -220,94 +220,94 @@ fn rejects_a_scan_that_ends_without_a_complete_image() {
     assert!(decode(&data).is_err(), "an empty entropy stream must not decode");
 }
 
-// ---- resampling kernels -------------------------------------------------
-// The decoder only reaches these through real fixtures; the edge cases below
-// (odd widths, a 1-pixel plane, odd heights) are exactly where an off-by-one
-// would read past the plane.
+// ---- malformed segment lengths ---------------------------------------
+// every marker payload is length-prefixed; a length that overruns the file or
+// contradicts its own content must stop the parse, never read past the buffer
+#[test]
+fn rejects_a_sof_that_overruns_the_file() {
+    // SOF0 declaring 40 bytes where only 11 exist
+    let mut data: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x28];
+    data.extend_from_slice(&[8u8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    assert!(decode(&data).is_err());
+}
 
-mod upsample_units {
-    use crate::jpeg::decode::upsample::{crop, upsample};
+#[test]
+fn rejects_a_sof_with_a_bad_length_or_precision() {
+    // seg < 8: a SOF too short to hold its own header
+    let short: Vec<u8> = vec![8u8, 0, 8, 0, 8];
+    assert!(decode(&jpeg(&[seg(0xC0, &short)])).is_err());
+    // seg == 8+nc*3 but the precision byte is 12, not 8
+    let mut p: Vec<u8> = Vec::new();
+    p.push(12); // 12-bit samples are not supported
+    p.extend_from_slice(&8u16.to_be_bytes());
+    p.extend_from_slice(&8u16.to_be_bytes());
+    p.push(1);
+    p.extend_from_slice(&[1, 0x11, 0]);
+    assert!(decode(&jpeg(&[seg(0xC0, &p)])).is_err());
+}
 
-    #[test]
-    fn crop_takes_the_leftmost_columns() {
-        // 3-pixel-wide rows padded to 4
-        let plane: Vec<u8> = vec![1, 2, 3, 9, 4, 5, 6, 9];
-        assert_eq!(crop(&plane, 4, 3, 2), vec![1, 2, 3, 4, 5, 6]);
-    }
+#[test]
+fn rejects_a_dht_that_overruns_the_file() {
+    let mut data: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xC4, 0xFF, 0xFF];
+    data.extend_from_slice(&[0u8; 8]);
+    assert!(decode(&data).is_err());
+}
 
-    #[test]
-    fn zero_sampling_factors_are_refused() {
-        assert!(upsample(&[0u8; 16], 4, 4, 0, 1, 1, 1, 4, 4).is_none());
-        assert!(upsample(&[0u8; 16], 4, 4, 1, 0, 1, 1, 4, 4).is_none());
-    }
+#[test]
+fn rejects_a_dqt_that_overruns_the_file() {
+    let mut data: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0xFF, 0xFF];
+    data.extend_from_slice(&[0u8; 8]);
+    assert!(decode(&data).is_err());
+}
 
-    #[test]
-    fn h2v2_doubles_a_plane() {
-        // 2x2 plane → 4x4 output; a constant plane must stay constant
-        let plane: Vec<u8> = vec![50u8; 4];
-        let out: Vec<u8> = upsample(&plane, 2, 2, 1, 1, 2, 2, 4, 4).expect("h2v2");
-        assert_eq!(out.len(), 16);
-        assert!(out.iter().all(|&v| v == 50), "a flat plane must resample flat, got {out:?}");
-    }
+#[test]
+fn rejects_an_sos_that_overruns_the_file() {
+    let sof: Vec<u8> = sof0(8, 8, &[(1, 0x11, 0)]);
+    let mut data: Vec<u8> = jpeg(&[sof]);
+    // strip the EOI and append a SOS with a bogus length
+    data.truncate(data.len() - 2);
+    data.extend_from_slice(&[0xFF, 0xDA, 0xFF, 0xFF, 1, 1, 0, 0, 63, 0]);
+    assert!(decode(&data).is_err());
+}
 
-    #[test]
-    fn h2v2_handles_an_odd_output_width() {
-        // w=3 exercises the `i*2+1 < w` guard on the last column
-        let plane: Vec<u8> = vec![10u8; 4];
-        let out: Vec<u8> = upsample(&plane, 2, 2, 1, 1, 2, 2, 3, 4).expect("h2v2 odd");
-        assert_eq!(out.len(), 12);
-        assert!(out.iter().all(|&v| v == 10));
-    }
+// a DQT entry with 16-bit precision (pq=1) must be read as two-byte values
+#[test]
+fn a_sixteen_bit_quant_table_is_read_wide() {
+    // one table, pq=1, sixty-four 16-bit entries
+    let mut p: Vec<u8> = vec![0x10];
+    for i in 0..64u16 { p.extend_from_slice(&(i + 1).to_be_bytes()); }
+    let dqt: Vec<u8> = seg(0xDB, &p);
+    // 16-bit tables are legal but this file has no scan, so it must still reach
+    // the EOI guard rather than failing on the table
+    let sof: Vec<u8> = sof0(8, 8, &[(1, 0x11, 0)]);
+    let data: Vec<u8> = jpeg(&[dqt, sof]);
+    assert!(decode(&data).is_err(), "no scan means no image");
+}
 
-    #[test]
-    fn h2v2_handles_an_odd_output_height() {
-        // oh=3 takes the dy=0 branch on the final row
-        let plane: Vec<u8> = vec![20u8; 4];
-        let out: Vec<u8> = upsample(&plane, 2, 2, 1, 1, 2, 2, 4, 3).expect("h2v2 odd h");
-        assert_eq!(out.len(), 12);
-        assert!(out.iter().all(|&v| v == 20));
-    }
+// a 16-bit DQT entry that runs past its own segment is refused
+#[test]
+fn a_truncated_sixteen_bit_quant_table_is_refused() {
+    let mut p: Vec<u8> = vec![0x10];
+    p.extend_from_slice(&[0u8; 4]); // only two 16-bit entries
+    assert!(decode(&jpeg(&[seg(0xDB, &p)])).is_err());
+}
 
-    #[test]
-    fn h2v1_doubles_width_only() {
-        let plane: Vec<u8> = vec![80u8; 4];
-        let out: Vec<u8> = upsample(&plane, 2, 2, 1, 1, 2, 1, 4, 2).expect("h2v1");
-        assert_eq!(out.len(), 8);
-        assert!(out.iter().all(|&v| v == 80));
-    }
+// a valid DRI (length 4) is accepted; the wrong length is refused
+#[test]
+fn a_valid_dri_is_accepted() {
+    let sof: Vec<u8> = sof0(8, 8, &[(1, 0x11, 0)]);
+    // DRI with a restart interval of 1, then EOI without a scan
+    let dri: Vec<u8> = seg(0xDD, &1u16.to_be_bytes());
+    let data: Vec<u8> = jpeg(&[dri, sof]);
+    // no scan at all → still an error, but the DRI itself parsed
+    assert!(decode(&data).is_err());
+}
 
-    #[test]
-    fn h2v1_handles_a_one_pixel_wide_plane() {
-        // pw=1 makes every `min(pw - 1)` clamp hit the same byte
-        let plane: Vec<u8> = vec![33u8; 1];
-        let out: Vec<u8> = upsample(&plane, 1, 1, 1, 1, 2, 1, 2, 1).expect("h2v1 narrow");
-        assert_eq!(out, vec![33, 33]);
-    }
-
-    #[test]
-    fn h2v1_handles_an_odd_width() {
-        let plane: Vec<u8> = vec![60u8; 3];
-        let out: Vec<u8> = upsample(&plane, 3, 1, 1, 1, 2, 1, 5, 1).expect("h2v1 odd");
-        assert_eq!(out.len(), 5);
-        assert!(out.iter().all(|&v| v == 60));
-    }
-
-    #[test]
-    fn plain_kernel_replicates_for_exotic_ratios() {
-        // 4:1 horizontal, 1:1 vertical — neither fancy kernel applies
-        let plane: Vec<u8> = vec![1, 2, 3, 4];
-        let out: Vec<u8> = upsample(&plane, 4, 1, 1, 1, 4, 1, 16, 1).expect("plain");
-        assert_eq!(out.len(), 16);
-        // nearest neighbour: each source pixel repeated four times
-        assert_eq!(out, vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]);
-    }
-
-    #[test]
-    fn plain_kernel_handles_vertical_replication() {
-        // 1:2 vertical
-        let plane: Vec<u8> = vec![7, 8];
-        let out: Vec<u8> = upsample(&plane, 2, 1, 1, 1, 1, 2, 2, 2).expect("plain vertical");
-        assert_eq!(out.len(), 4);
-        assert_eq!(out, vec![7, 8, 7, 8], "rows repeat, columns stay");
-    }
+// a scan naming more components than the frame has is refused
+#[test]
+fn rejects_a_scan_with_too_many_components() {
+    let sof: Vec<u8> = sof0(8, 8, &[(1, 0x11, 0)]);
+    // ns=3 in a one-component frame, with a length that matches ns
+    let sos: Vec<u8> = seg(0xDA, &[3, 1, 0, 1, 0, 1, 0, 0, 63, 0]);
+    assert!(decode(&jpeg(&[sof, sos])).is_err());
 }

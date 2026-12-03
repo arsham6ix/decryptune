@@ -824,6 +824,23 @@ def test_fspath_bytes_input_and_out(sp, src_file, tmp_path):
     assert dst.read_bytes() == sp.proc(input=src_file, key=KEY_HEX)
 
 
+class _BadFspath:
+    """__fspath__ that returns something that is neither str nor bytes."""
+
+    def __fspath__(self):
+        return 42
+
+
+def test_fspath_bad_return_is_a_coded_error(sp, src_file):
+    # a PathLike returning an int is not a path — coded error, not a TypeError leak
+    with pytest.raises(DecrypTuneError) as e:
+        sp.proc(input=_BadFspath(), key=KEY_HEX)
+    assert e.value.code == 9
+    with pytest.raises(DecrypTuneError) as e:
+        sp.proc(input=src_file, out=_BadFspath(), key=KEY_HEX)
+    assert e.value.code == 10
+
+
 def test_out_is_directory_no_tmp_litter(sp, src_file, tmp_path):
     # rename onto an existing directory fails — the tmp file must not be left behind
     out_dir = tmp_path / "outdir"

@@ -143,9 +143,10 @@ impl BitWriter {
     }
 }
 
-// libjpeg quality scaling — q<50 uses 5000/q, else 200−2q
-fn scale_qt(base: &[u16; 64]) -> [u16; 64] {
-    let scale: i32 = if QUALITY < 50 { 5000 / QUALITY } else { 200 - 2 * QUALITY };
+// libjpeg quality scaling — q<50 uses 5000/q, else 200−2q. `quality` is a
+// parameter, not the const, so both arms are reachable from a test
+fn scale_qt(base: &[u16; 64], quality: i32) -> [u16; 64] {
+    let scale: i32 = if quality < 50 { 5000 / quality } else { 200 - 2 * quality };
     let mut t: [u16; 64] = [0; 64];
     for i in 0..64 {
         t[i] = ((base[i] as i32 * scale + 50) / 100).clamp(1, 255) as u16;
@@ -260,7 +261,7 @@ pub(crate) fn encode(pix: &[u8], w: usize, h: usize, ch: usize) -> Result<Vec<u8
     } else {
         rgb_to_ycc(pix, w, h)
     };
-    let (qt_y, qt_c): ([u16; 64], [u16; 64]) = (scale_qt(&Q_LUMA), scale_qt(&Q_CHROMA));
+    let (qt_y, qt_c): ([u16; 64], [u16; 64]) = (scale_qt(&Q_LUMA, QUALITY), scale_qt(&Q_CHROMA, QUALITY));
     let cos: [[f32; 8]; 8] = super::build_cos();
     let (dc_y, ac_y): (EncTable, EncTable) = (EncTable::build(&DC_LUMA_BITS, &DC_VALS), EncTable::build(&AC_LUMA_BITS, &AC_LUMA_VALS));
     let (dc_c, ac_c): (EncTable, EncTable) = (EncTable::build(&DC_CHROMA_BITS, &DC_VALS), EncTable::build(&AC_CHROMA_BITS, &AC_CHROMA_VALS));
@@ -330,3 +331,7 @@ fn emit_unit(plane: &[u8], w: usize, h: usize, bx: usize, by: usize, qt: &[u16; 
     quantize(&mut coef, qt);
     emit_block(bw, &coef, dc, ac, pred);
 }
+
+#[cfg(test)]
+#[path = "encode_tests.rs"]
+mod encode_tests;

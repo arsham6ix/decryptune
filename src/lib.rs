@@ -10,6 +10,13 @@ mod process;
 
 #[cfg(test)]
 mod props;
+
+#[cfg(test)]
+mod guard_tests;
+
+#[cfg(test)]
+mod spam_tests;
+
 mod api;
 mod tune;
 

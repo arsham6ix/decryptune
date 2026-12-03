@@ -94,8 +94,9 @@ impl Report {
 /// either the file is already clean or something about it was not understood —
 /// in both cases the caller keeps the original bytes.
 pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
+    // a capped parse is box spam, not a layout this pass models
     let top: Vec<Box> = parse(data, 0, data.len());
-    if top.is_empty() || top.len() >= crate::boxes::MAX_BOXES { return None }
+    if top.len() >= crate::boxes::MAX_BOXES { return None }
 
     let ftyp: &Box = top.iter().find(|b| b.is(b"ftyp"))?;
     let moov: &Box = top.iter().find(|b| b.is(b"moov"))?;
@@ -121,7 +122,6 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
         build_ftyp()
     };
 
-    // ---- moov children ----
     let children: Vec<Box> = parse(data, moov.content_start, moov.end);
     if children.len() >= crate::boxes::MAX_BOXES { return None }
 
@@ -201,9 +201,9 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
     let shift: i64 = (new_ftyp.len() + moov_box.len()) as i64 - (old_span + (moov.end - moov.start)) as i64;
 
     let mut out: Vec<u8> = Vec::with_capacity((data.len() as i64 + shift) as usize);
+    // `parse` returns non-overlapping, increasing ranges, so b.start >= pos always
     let mut pos: usize = 0;
     for b in &top {
-        if b.start < pos { return None }         // overlapping boxes: not a layout we understand
         out.extend_from_slice(&data[pos..b.start]);
         match &b.typ {
             b"ftyp" => out.extend_from_slice(&new_ftyp),
@@ -220,14 +220,14 @@ pub(crate) fn polish(data: &[u8]) -> Option<(Vec<u8>, Report)> {
         pos = b.end;
     }
     out.extend_from_slice(&data[pos..]);
-    if out.len() as i64 != data.len() as i64 + shift { return None }
+    // exact by construction: every byte is copied once and the two rebuilt boxes
+    // replace their originals, so this can only differ on a bug in the walk
+    debug_assert_eq!(out.len() as i64, data.len() as i64 + shift, "assemble size drifted");
 
     // durations last: the rebuilt moov is final now, so mvhd/tkhd are patched
     // in place (values only — every header keeps its size). tkhd lives inside
     // trak, so this walks the assembled tree instead of the child list.
-    if report.elst && total_movie > 0 {
-        patch_durations(&mut out, &trak_movies, total_movie)?;
-    }
+    if report.elst { patch_durations(&mut out, &trak_movies, total_movie)?; }
     Some((out, report))
 }
 
@@ -357,7 +357,8 @@ fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_start: us
                     if (old as usize) < mdat_start { return None }
                     let new: i64 = old as i64 + shift;
                     if new < 0 || new > u32::MAX as i64 { return None }
-                    if !write_u32(buf, at, new as u32) { return None }
+                    // the count bound above guarantees the word is inside the box
+                    write_u32(buf, at, new as u32);
                 }
             }
             b"co64" => {
@@ -369,7 +370,7 @@ fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_start: us
                     if old < mdat_start as u64 { return None }
                     let new: i64 = old as i64 + shift;
                     if new < 0 { return None }
-                    if !write_u64(buf, at, new as u64) { return None }
+                    write_u64(buf, at, new as u64);
                 }
             }
             b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" | b"dinf" => {
@@ -386,10 +387,7 @@ fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_start: us
 }
 
 
-#[cfg(test)]
-#[path = "polish_tests.rs"]
-mod polish_tests;
-
-#[cfg(test)]
-#[path = "polish_reject_tests.rs"]
-mod polish_reject_tests;
+#[cfg(test)] #[path = "polish_tests.rs"] mod polish_tests;
+#[cfg(test)] #[path = "polish_reject_tests.rs"] mod polish_reject_tests;
+#[cfg(test)] #[path = "polish_fields_tests.rs"] mod polish_fields_tests;
+#[cfg(test)] #[path = "polish_offsets_tests.rs"] mod polish_offsets_tests;

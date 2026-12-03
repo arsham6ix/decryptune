@@ -149,6 +149,90 @@ mod tests {
                 "past the depth cap the raw bytes must pass through");
     }
 
+    // a stsd whose entries parse but carry no enca/sinf leaves the sample entry
+    // bytes verbatim, and a stsd too short to hold a header is copied as-is
+    #[test]
+    fn stsd_passthrough_shapes() {
+        // end - start < 8: the 8-byte (count + version/flags) prefix is missing
+        let short: Vec<u8> = box_bytes(b"stsd", &[0u8; 4]);
+        let out: Vec<u8> = rebuild_container(&short, 0, short.len(), 0);
+        assert!(out.windows(4).any(|w| w == b"stsd"), "a short stsd must still be emitted");
+
+        // a stsd holding a non-enca entry keeps it verbatim
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&box_bytes(b"mp4a", &[0u8; 28]));
+        let stsd: Vec<u8> = full(b"stsd", 0, 0, &p);
+        let out: Vec<u8> = rebuild_container(&stsd, 0, stsd.len(), 0);
+        assert!(out.windows(4).any(|w| w == b"mp4a"), "a plain sample entry must survive");
+    }
+
+    // an enca whose sinf carries no frma keeps the mp4a default — and any
+    // sibling box of the sample entry is preserved
+    #[test]
+    fn enca_without_frma_keeps_the_default_fourcc() {
+        let sinf: Vec<u8> = box_bytes(b"sinf", &box_bytes(b"schi", &[0u8; 8]));
+        let mut payload: Vec<u8> = vec![0u8; 28];
+        payload.extend_from_slice(&sinf);
+        payload.extend_from_slice(&box_bytes(b"free", &[1u8; 4])); // a sibling
+        let enca: Vec<u8> = box_bytes(b"enca", &payload);
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&enca);
+        let stsd: Vec<u8> = full(b"stsd", 0, 0, &p);
+        let out: Vec<u8> = rebuild_container(&stsd, 0, stsd.len(), 0);
+        assert!(out.windows(4).any(|w| w == b"mp4a"),
+                "without frma the entry falls back to mp4a");
+        assert!(out.windows(4).any(|w| w == b"free"), "the sibling must be kept");
+        assert!(!out.windows(4).any(|w| w == b"enca"), "the encrypted fourcc must be rewritten");
+    }
+
+    // a frma too short to carry a fourcc is ignored, not read past
+    #[test]
+    fn a_truncated_frma_is_ignored() {
+        let frma: Vec<u8> = box_bytes(b"frma", &[0u8; 2]); // a plain box; 2 < 4 fourcc bytes
+        let sinf: Vec<u8> = box_bytes(b"sinf", &frma);
+        let mut payload: Vec<u8> = vec![0u8; 28];
+        payload.extend_from_slice(&sinf);
+        let enca: Vec<u8> = box_bytes(b"enca", &payload);
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&enca);
+        let stsd: Vec<u8> = full(b"stsd", 0, 0, &p);
+        let out: Vec<u8> = rebuild_container(&stsd, 0, stsd.len(), 0);
+        assert!(out.windows(4).any(|w| w == b"mp4a"), "a short frma must not change the fourcc");
+    }
+
+    // a stray sinf sitting directly in the stsd (not inside a sample entry) is dropped
+    #[test]
+    fn a_stray_sinf_in_the_stsd_is_dropped() {
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&box_bytes(b"sinf", &box_bytes(b"schi", &[0u8; 4])));
+        let stsd: Vec<u8> = full(b"stsd", 0, 0, &p);
+        let out: Vec<u8> = rebuild_container(&stsd, 0, stsd.len(), 0);
+        assert!(!out.windows(4).any(|w| w == b"sinf"),
+                "a sinf outside a sample entry must not be carried out");
+    }
+
+    // a co64 with entries is chunk data too, and a nested container below the
+    // depth cap is searched
+    #[test]
+    fn co64_entries_and_nested_containers_are_searched() {
+        let co64: Vec<u8> = full(b"co64", 0, 0, &{
+            let mut p: Vec<u8> = Vec::new();
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&4096u64.to_be_bytes());
+            p
+        });
+        let mdia: Vec<u8> = box_bytes(b"mdia", &box_bytes(b"minf", &box_bytes(b"stbl", &co64)));
+        assert!(has_chunk_offsets(&mdia, 0), "nested co64 offsets must be found");
+
+        // CONTAINERS recursion: an unrecognised container breaks the chain
+        let unknown: Vec<u8> = box_bytes(b"udta", &co64);
+        assert!(!has_chunk_offsets(&unknown, 0), "udta is not on the search path");
+    }
+
     // ---- find_kid / parse_tenc -------------------------------------------
     fn tenc(version: u8) -> Vec<u8> {
         // parse_tenc reads the version at content+0 and the KID at
@@ -236,6 +320,70 @@ mod tests {
     #[test]
     fn empty_moov_has_no_kid() {
         let data: Vec<u8> = box_bytes(b"moov", &box_bytes(b"mvhd", &[0u8; 100]));
+        assert_eq!(find_kid(&data), None);
+    }
+
+    // ---- the remaining shape guards --------------------------------------
+    // an enca too short to hold the 28-byte audio sample entry prefix is copied
+    // through untouched, and a KID search that goes deeper than the cap stops
+    #[test]
+    fn a_truncated_enca_is_copied_through() {
+        // rebuild_enca returns the raw bytes and the mp4a default; the caller
+        // still wraps it in an mp4a header, so the ENTRY survives (its payload
+        // is what was short) — assert on the default fourcc instead
+        let enca: Vec<u8> = box_bytes(b"enca", &[0u8; 12]); // < 28 bytes
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&enca);
+        let stsd: Vec<u8> = full(b"stsd", 0, 0, &p);
+        let out: Vec<u8> = rebuild_container(&stsd, 0, stsd.len(), 0);
+        assert!(out.windows(4).any(|w| w == b"mp4a"),
+                "a short enca falls back to the mp4a fourcc without panicking");
+        assert!(!out.windows(4).any(|w| w == b"enca"), "and the encrypted fourcc is gone");
+    }
+
+    #[test]
+    fn the_kid_search_stops_at_the_depth_cap() {
+        // nest the search path deeper than MAX_TREE_DEPTH
+        let mut inner: Vec<u8> = box_bytes(b"tenc", &{
+            let mut p: Vec<u8> = vec![0u8; 8];
+            p.extend_from_slice(&[0xAB; 16]);
+            p
+        });
+        for _ in 0..20 { inner = box_bytes(b"trak", &inner); }
+        let data: Vec<u8> = box_bytes(b"moov", &inner);
+        assert_eq!(find_kid(&data), None, "a KID below the depth cap must not be found");
+    }
+
+    // a trex shorter than its 20-byte content is skipped, and a tenc whose KID
+    // would run past its own box yields None
+    #[test]
+    fn a_trex_that_cannot_hold_its_fields_is_ignored() {
+        let trex: Vec<u8> = full(b"trex", 0, 0, &[0u8; 8]); // needs 16
+        let data: Vec<u8> = box_bytes(b"moov", &box_bytes(b"mvex", &trex));
+        let top = parse(&data, 0, data.len());
+        assert_eq!(trex_defaults(&data, &top), None);
+    }
+
+    #[test]
+    fn a_tenc_too_short_for_the_kid_is_none() {
+        // 24 bytes of content: version(1)+flags(3)+reserved+pattern(3)+... but
+        // only 4 of the 16 KID bytes
+        let short: Vec<u8> = box_bytes(b"tenc", &{
+            let mut p: Vec<u8> = vec![0u8; 4];
+            p.extend_from_slice(&[0xAB; 4]);
+            p
+        });
+        let sinf: Vec<u8> = box_bytes(b"sinf", &box_bytes(b"schi", &short));
+        let mut payload: Vec<u8> = vec![0u8; 28];
+        payload.extend_from_slice(&sinf);
+        let enca: Vec<u8> = box_bytes(b"enca", &payload);
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&enca);
+        let stsd: Vec<u8> = full(b"stsd", 0, 0, &p);
+        let data: Vec<u8> = box_bytes(b"moov", &box_bytes(b"trak", &box_bytes(
+            b"mdia", &box_bytes(b"minf", &box_bytes(b"stbl", &stsd)))));
         assert_eq!(find_kid(&data), None);
     }
 }

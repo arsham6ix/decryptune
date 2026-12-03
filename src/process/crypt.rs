@@ -63,13 +63,13 @@ pub(super) fn hist(buf: &[u8]) -> [u64; 256] {
     total
 }
 
-pub(super) fn chi2_hist(h: &[u64; 256], n: usize) -> f64 {
+pub(crate) fn chi2_hist(h: &[u64; 256], n: usize) -> f64 {
     if n == 0 { return 0.0; }
     let e: f64 = n as f64 / 256.0;
     h.iter().map(|&o| { let d: f64 = o as f64 - e; d * d / e }).sum()
 }
 
-pub(super) fn chi2(buf: &[u8]) -> f64 {
+pub(crate) fn chi2(buf: &[u8]) -> f64 {
     let n: usize = buf.len();
     if n == 0 { return 0.0; }
     chi2_hist(&hist(buf), n)
