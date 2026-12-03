@@ -4,7 +4,7 @@
 // pixel test compares against Pillow ground truth saved there as raw RGB.
 // The encoder is validated by self-roundtrip plus a Pillow-decodable dump.
 
-use crate::jpeg::decode::upsample;
+use crate::jpeg::decode::upsample::upsample;
 use crate::jpeg::{decode, encode};
 
 // fixture path inside the JPEG_FIXTURES directory — None → tests skip
