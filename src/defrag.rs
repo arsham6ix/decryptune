@@ -370,3 +370,7 @@ pub(crate) fn defragment(data: &[u8]) -> Result<Option<Vec<u8>>, Err> {
 #[cfg(test)]
 #[path = "defrag_tests.rs"]
 mod defrag_tests;
+
+#[cfg(test)]
+#[path = "defrag_fields_tests.rs"]
+mod defrag_fields_tests;

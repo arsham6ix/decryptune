@@ -389,3 +389,7 @@ fn walk_offsets(buf: &mut [u8], lo: usize, hi: usize, shift: i64, mdat_start: us
 #[cfg(test)]
 #[path = "polish_tests.rs"]
 mod polish_tests;
+
+#[cfg(test)]
+#[path = "polish_reject_tests.rs"]
+mod polish_reject_tests;
