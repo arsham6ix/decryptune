@@ -59,6 +59,12 @@ pub(crate) fn pre_resolve_cover(meta: &mut CoreMeta) -> Result<(), Err> {
 
 const UTF8: u32 = 1;
 
+// a text tag lands in the ilst verbatim, so an untrusted source could inflate a
+// 235KB file to 50MB with one title. The cover already has a 32MB cap; the tags
+// get the same ceiling so the two paths behave alike. Any real tag is far below
+// this (a full lyric sheet is tens of KB).
+const MAX_TAG_BYTES: usize = 32 * 1024 * 1024;
+
 // iTunes tag items are written straight into the ilst buffer — no per-tag
 // intermediate allocation
 fn push_item(out: &mut Vec<u8>, fourcc: &[u8; 4], kind: u32, payload: &[u8]) {
@@ -69,8 +75,10 @@ fn push_item(out: &mut Vec<u8>, fourcc: &[u8; 4], kind: u32, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn push_text(out: &mut Vec<u8>, fourcc: &[u8; 4], value: &str) {
+fn push_text(out: &mut Vec<u8>, fourcc: &[u8; 4], value: &str) -> Result<(), Err> {
+    if value.len() > MAX_TAG_BYTES { return Err(Err::TagTooLarge); }
     push_item(out, fourcc, UTF8, value.as_bytes());
+    Ok(())
 }
 
 fn num_pair(n: u32, total: Option<u32>) -> [u8; 8] {
@@ -79,7 +87,8 @@ fn num_pair(n: u32, total: Option<u32>) -> [u8; 8] {
 }
 
 // mean/name are standalone tag boxes (nested data atoms break every standards parser)
-fn push_freeform(out: &mut Vec<u8>, name: &str, value: &str) {
+fn push_freeform(out: &mut Vec<u8>, name: &str, value: &str) -> Result<(), Err> {
+    if value.len() > MAX_TAG_BYTES || name.len() > MAX_TAG_BYTES { return Err(Err::TagTooLarge); }
     fn tag_box(out: &mut Vec<u8>, typ: &[u8; 4], value: &str) {
         write_header(out, typ, 4 + value.len());
         out.extend_from_slice(&UTF8.to_be_bytes());
@@ -96,20 +105,21 @@ fn push_freeform(out: &mut Vec<u8>, name: &str, value: &str) {
     tag_box(out, b"mean", "com.apple.iTunes");
     tag_box(out, b"name", name);
     out.extend_from_slice(&d);
+    Ok(())
 }
 
 fn build_items(out: &mut Vec<u8>, meta: &CoreMeta) -> Result<(), Err> {
-    if let Some(title) = &meta.title { push_text(out, b"\xA9nam", title); }
-    if let Some(date) = &meta.date { push_text(out, b"\xA9day", date); }
+    if let Some(title) = &meta.title { push_text(out, b"\xA9nam", title)?; }
+    if let Some(date) = &meta.date { push_text(out, b"\xA9day", date)?; }
     if let Some(artists) = &meta.artists {
-        for artist in artists { push_text(out, b"\xA9ART", artist); }
-        if let Some(first) = artists.first() { push_text(out, b"aART", first); }
+        for artist in artists { push_text(out, b"\xA9ART", artist)?; }
+        if let Some(first) = artists.first() { push_text(out, b"aART", first)?; }
     }
-    if let Some(value) = &meta.isrc { push_freeform(out, "ISRC", value); }
-    if let Some(value) = &meta.album { push_text(out, b"\xA9alb", value); }
-    if let Some(value) = &meta.genre { push_text(out, b"\xA9gen", value); }
-    if let Some(value) = &meta.lyrics { push_text(out, b"\xA9lyr", value); }
-    if let Some(value) = &meta.composer { push_text(out, b"\xA9wrt", value); }
+    if let Some(value) = &meta.isrc { push_freeform(out, "ISRC", value)?; }
+    if let Some(value) = &meta.album { push_text(out, b"\xA9alb", value)?; }
+    if let Some(value) = &meta.genre { push_text(out, b"\xA9gen", value)?; }
+    if let Some(value) = &meta.lyrics { push_text(out, b"\xA9lyr", value)?; }
+    if let Some(value) = &meta.composer { push_text(out, b"\xA9wrt", value)?; }
     if let Some(num) = meta.track { push_item(out, b"trkn", 0, &num_pair(num, meta.track_total)); }
     if let Some(num) = meta.disc { push_item(out, b"disk", 0, &num_pair(num, meta.disc_total)); }
     if let Some((data, kind)) = &meta.cover_ready {
@@ -119,6 +129,10 @@ fn build_items(out: &mut Vec<u8>, meta: &CoreMeta) -> Result<(), Err> {
         let prepared: Cover<'_> = crate::cover::prepare(&bytes)?;
         push_item(out, b"covr", prepared.kind, prepared.data.as_ref());
     }
+    // per-tag caps do not bound the total: 10k artists of 10KB each slipped
+    // through and produced a 96MB file from a 235KB input. The ilst as a whole
+    // gets the same ceiling.
+    if out.len() > MAX_TAG_BYTES { return Err(Err::TagTooLarge); }
     Ok(())
 }
 

@@ -209,6 +209,17 @@ pub(crate) fn defragment(data: &[u8]) -> Result<Option<Vec<u8>>, Err> {
     let mdia: &Box = trak_children.iter().find(|b| b.is(b"mdia")).ok_or(Err::ClassicUnsupported)?;
     let mdia_children: Vec<Box> = parse(data, mdia.content_start, mdia.end);
     let mdhd: &Box = mdia_children.iter().find(|b| b.is(b"mdhd")).ok_or(Err::ClassicUnsupported)?;
+    // the rebuild appends the fresh tables to every stbl it walks into, so the
+    // track must have EXACTLY one stbl: with none the samples are silently lost
+    // (the rewrite reported success while the trak held no sample table at all)
+    // and with two the same tables land twice (a player then sees 4 samples for
+    // 2, all pointing at the same bytes)
+    let stbls: usize = mdia_children.iter().filter(|b| b.is(b"minf")).map(|minf| {
+        parse(data, minf.content_start, minf.end).iter().filter(|b| b.is(b"stbl")).count()
+    }).sum();
+    if stbls != 1 || mdia_children.iter().filter(|b| b.is(b"minf")).count() != 1 {
+        return Err(Err::ClassicUnsupported);
+    }
     let movie_ts: u32 = timescale(&data[mvhd.content_start..mvhd.end])?;
     let media_ts: u32 = timescale(&data[mdhd.content_start..mdhd.end])?;
     if movie_ts == 0 || media_ts == 0 { return Err(Err::ClassicUnsupported); }
@@ -281,6 +292,14 @@ pub(crate) fn defragment(data: &[u8]) -> Result<Option<Vec<u8>>, Err> {
                             run_len += s as usize;
                         }
                         if data_start + run_len > data.len() { return Err(Err::ClassicUnsupported); }
+                        // the run must hold SAMPLE data, not container metadata:
+                        // an offset of 0 (or one aimed back into the moof) made the
+                        // rewrite copy moof bytes out as audio. Every legitimate run
+                        // lies inside an mdat payload — that is the invariant.
+                        let in_mdat: bool = top.iter()
+                            .filter(|m| m.is(b"mdat"))
+                            .any(|m| data_start >= m.content_start && data_start + run_len <= m.end);
+                        if !in_mdat { return Err(Err::ClassicUnsupported); }
                         if count > 0 {
                             chunks.push(ChunkRun { offset: data_start, len: run_len, samples: count });
                             next = Some(data_start + run_len);

@@ -489,6 +489,66 @@ def test_classic_moov_first(sp):
     assert count == 2
 
 
+def test_classic_track_structure_must_be_exact(sp):
+    """The rewrite appends the fresh sample tables to whatever stbl it walks, so
+    the track must have exactly one minf/stbl. With none the samples were lost
+    silently (success reported, trak holding no tables); with two the tables
+    landed twice (4 samples for 2). Both are now refused with code 15."""
+    n, size, dur = 2, 4096, 1024
+    mvhd = full_box(b"mvhd", 0, 0, u32(0) + u32(0) + u32(1000) + u32(12000) + bytes(80))
+    tkhd = full_box(b"tkhd", 0, 7, u32(0) + u32(0) + u32(1) + u32(0) + u32(12000) + u32(0) + u32(0) + bytes(60))
+    mdhd = full_box(b"mdhd", 0, 0, u32(0) + u32(0) + u32(44100) + u32(2048) + u32(0) + u32(0))
+
+    def file_with(minf_children):
+        trak = box(b"trak", tkhd + box(b"mdia", mdhd + box(b"minf", minf_children)))
+        moof = make_moof(1, [make_tfhd(default_duration=dur), make_trun([size] * n, 0, durations=[dur] * n)])
+        moof = set_offset(moof, len(moof) + 8)
+        return (box(b"ftyp", b"M4A " + u32(0) + b"M4A " + b"mp42" + b"isom") +
+                moof + box(b"mdat", bytes(size * n)) + box(b"moov", mvhd + trak))
+
+    for label, minf in [("no stbl", b""),
+                        ("two stbl", box(b"stbl", full_box(b"stco", 0, 0, u32(0))) * 2)]:
+        try:
+            sp.proc(input=file_with(minf), classic=True)
+            raise AssertionError(f"{label}: rewrite accepted a track it cannot express")
+        except DecrypTuneError as e:
+            assert e.code == 15, (label, e)
+
+
+def test_classic_rejects_sample_data_outside_mdat(sp):
+    """A trun data_offset of 0 points at the moof itself. The rewrite used to
+    copy those container bytes out as audio (the range was only checked against
+    the file end). Sample data must lie inside an mdat payload."""
+    n, size, dur = 2, 4096, 1024
+    moof = make_moof(1, [make_tfhd(default_duration=dur), make_trun([size] * n, 0, durations=[dur] * n)])
+    moof = set_offset(moof, 0)  # aimed at the moof, not the mdat
+    data = (box(b"ftyp", b"M4A " + u32(0) + b"M4A " + b"mp42" + b"isom") +
+            moof + box(b"mdat", bytes(size * n)) + make_moov())
+    try:
+        sp.proc(input=data, classic=True)
+        raise AssertionError("the rewrite accepted sample data inside the moof")
+    except DecrypTuneError as e:
+        assert e.code == 15, e
+
+
+def test_error_tag_too_large(sp, sample):
+    """A text tag lands in the ilst verbatim — capped like the cover (code 16)
+    so an untrusted tag cannot inflate a 235KB file to 50MB."""
+    data, _ = sample
+    try:
+        sp.proc(input=data, key=KEY_HEX, meta=TuneMeta(title="x" * (32 * 1024 * 1024 + 1)))
+        raise AssertionError("a 32MB+ tag was accepted")
+    except DecrypTuneError as e:
+        assert e.code == 16, e
+    # per-tag caps do not bound the total: 10k artists of 10KB used to produce
+    # a 96MB file from this 235KB input
+    try:
+        sp.proc(input=data, key=KEY_HEX, meta=TuneMeta(artists=["y" * 10000 for _ in range(10000)]))
+        raise AssertionError("an aggregate-amplified tag block was accepted")
+    except DecrypTuneError as e:
+        assert e.code == 16, e
+
+
 def test_error_classic_unsupported(sp):
     """A fragmented layout the rewrite cannot express raises coded error 15 —
     wrapped as DecrypTuneError like every other native code (the [N] relay

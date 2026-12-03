@@ -21,7 +21,8 @@ pub(crate) enum Err {
     BadCover            = 12,
     CoverNotFound       = 13, // additive: a missing cover path must not read as a missing input
     CoverTooLarge       = 14, // additive: an absurd cover must not flow into the ilst whole
-    ClassicUnsupported  = 15  // additive: a fragmented layout the classic rewrite cannot express
+    ClassicUnsupported  = 15, // additive: a fragmented layout the classic rewrite cannot express
+    TagTooLarge         = 16  // additive: a text tag lands in the ilst verbatim, so it is capped like the cover
 }
 
 impl Err {
@@ -41,7 +42,8 @@ impl Err {
             Err::MetaNeedsFragmented => "metadata write requires a fragmented file (non-empty chunk offsets)",
             Err::BadCover            => "unsupported cover format: expected JPEG or PNG",
             Err::CoverTooLarge       => "cover too large (max 32 MB)",
-            Err::ClassicUnsupported  => "cannot rewrite as a classic mp4 (unsupported or malformed fragmented layout)"
+            Err::ClassicUnsupported  => "cannot rewrite as a classic mp4 (unsupported or malformed fragmented layout)",
+            Err::TagTooLarge         => "tag too large (max 32 MB)"
         }
     }
 }

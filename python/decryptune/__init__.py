@@ -63,7 +63,7 @@ class DecrypTuneError(Exception):
 # all error messages are authored by the native core (error.rs) — this wrapper
 # relays [code] + message; anything outside the known code range (or without a
 # [N] prefix) is not a native error and propagates unchanged
-_NATIVE_CODES: frozenset[int] = frozenset(range(1, 16))  # 15 = ClassicUnsupported is the last (error.rs)
+_NATIVE_CODES: frozenset[int] = frozenset(range(1, 17))  # 16 = TagTooLarge is the last (error.rs)
 
 
 def _to_err(exc: Exception) -> DecrypTuneError | None:
@@ -123,9 +123,10 @@ class DecrypTune:
                  sidx/mvex; durations and edit lists are fixed. Audio data is
                  copied, never re-encoded. The CDN's DASH-flavoured header is
                  also cleaned: ftyp brands become M4A, the ID32 packager meta is
-                 dropped, an over-long edit list is clipped. A file without
-                 fragments passes through unchanged. Raises error 15 when the
-                 layout cannot be expressed as a classic MP4.
+                 dropped, an over-long edit list is clipped. A file that needs no
+                 rewrite passes through unchanged; a non-fragmented file still
+                 gets its header polished. Raises error 15 when the layout
+                 cannot be expressed as a classic MP4.
 
         Returns None when out is a path, bytes when out is None.
         All parameters are keyword-only.
