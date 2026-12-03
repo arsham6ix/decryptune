@@ -549,6 +549,25 @@ def test_error_tag_too_large(sp, sample):
         assert e.code == 16, e
 
 
+def test_truncated_input_is_refused(sp, sample):
+    """A partial top-level parse used to be treated as the whole file: a file
+    whose 2nd box had a corrupt size came back as a 28-byte "successful" output
+    (160KB in, one ftyp out). The walk now requires the boxes to cover the
+    input exactly and a top-level moov to exist."""
+    data, _ = sample
+    # corrupt the size of the second top-level box, whatever it is
+    first = struct.unpack_from(">I", data, 0)[0]
+    truncated = data[:first] + u32(0x7FFFFFFF) + data[first + 4:]
+    for label, src in [("corrupt 2nd box", truncated),
+                       ("missing moov", data[:data.rfind(b"moov") - 4]),
+                       ("ftyp only", data[:first])]:
+        try:
+            sp.proc(input=src)
+            raise AssertionError(f"{label}: accepted a file with no usable top level")
+        except DecrypTuneError as e:
+            assert e.code == 4, (label, e)
+
+
 def test_error_classic_unsupported(sp):
     """A fragmented layout the rewrite cannot express raises coded error 15 —
     wrapped as DecrypTuneError like every other native code (the [N] relay
@@ -958,15 +977,11 @@ def test_subsample_encrypted_passthrough(sp):
     # samples — full-sample decryption would corrupt the clear bytes, so the
     # fragment passes through instead of decrypting wrongly
     iv = bytes([5, 5, 5, 5, 5, 5, 5, 5])
-    senc = box(b"senc", u32(0x00000002) + u32(1) + iv +
-               u16(1) + u16(2) + u32(6))  # one entry: 2 clear + 6 protected
-    moof = make_moof(1, [make_tfhd(), make_trun([64], 0)])
-    i = moof.find(b"trun")
-    moof = moof[:i + 12] + i32(len(moof) + 8) + moof[i + 16:]
-    traf_pos = moof.find(make_senc([iv]))
-    moof = moof[:traf_pos] + senc + moof[traf_pos + len(make_senc([iv])):]
-    data = box(b"ftyp", b"M4A " + u32(0) + b"M4A " + b"mp42" + b"isom") + \
-        moof + box(b"mdat", ctr_crypt(KEY, iv, bytes([0x33]) * 64)) + make_moov()
+    senc = full_box(b"senc", 0, 2, u32(1) + iv + u16(1) + u16(2) + u32(6))  # 2 clear + 6 protected
+    moof = make_moof(1, [make_tfhd(), make_trun([64], 0), senc])
+    moof = set_offset(moof, len(moof) + 8)
+    data = (box(b"ftyp", b"M4A " + u32(0) + b"M4A " + b"mp42" + b"isom") +
+            moof + box(b"mdat", ctr_crypt(KEY, iv, bytes([0x33]) * 64)) + make_moov())
     assert sp.proc(input=data, key=KEY_HEX, strict=True) == sp.proc(input=data)
 
 
@@ -985,9 +1000,11 @@ def test_fuzz_no_native_panics(sp, sample):
 
 @pytest.mark.parametrize(("version", "content_len"), [(0, 23), (1, 28), (1, 31)])
 def test_hostile_truncated_sidx(sp, version, content_len):
-    # a v1 header is longer than v0 — the count word must not be read past the box
+    # a v1 header is longer than v0 — the count word must not be read past the
+    # box. The input carries a real moov so only the sidx guards are exercised.
     content = bytes([version, 0, 0, 0]) + bytes(content_len - 4)
-    hostile = box(b"ftyp", b"M4A isom") + box(b"sidx", content)
+    hostile = (box(b"ftyp", b"M4A " + u32(0) + b"M4A " + b"mp42" + b"isom") +
+               box(b"sidx", content) + make_moov())
     assert isinstance(sp.proc(input=hostile), bytes)
 
 

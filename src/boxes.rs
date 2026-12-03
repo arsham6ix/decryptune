@@ -19,23 +19,33 @@ impl Box {
 pub const MAX_BOXES: usize = 2_000_000;
 
 pub fn parse(data: &[u8], start: usize, end: usize) -> Vec<Box> {
+    parse_full(data, start, end).0
+}
+
+// parse that also reports whether the walk consumed the WHOLE range. A hostile
+// or truncated file stops at the first bad box size, and a caller that treats
+// the partial list as the whole file then emitted a truncated output while
+// reporting success — a 160KB file became 28 bytes with no error at all.
+pub fn parse_full(data: &[u8], start: usize, end: usize) -> (Vec<Box>, bool) {
     let mut out: Vec<Box> = Vec::new();
     let mut pos: usize = start;
     while pos + 8 <= end {
-        if out.len() >= MAX_BOXES { break; }
+        if out.len() >= MAX_BOXES { return (out, false); }
         let (size, hlen): (usize, usize) = match u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) {
             0                    => (end - pos, 8),
             1 if pos + 16 <= end => (u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize, 16),
-            1                    => break,
+            1                    => return (out, false),
             n                    => (n as usize, 8)
         };
-        if size < hlen || pos + size > end { break; }
+        if size < hlen || pos + size > end { return (out, false); }
         let mut typ: [u8; 4] = [0u8; 4];
         typ.copy_from_slice(&data[pos + 4..pos + 8]);
         out.push(Box { typ, start: pos, content_start: pos + hlen, end: pos + size });
         pos += size;
     }
-    out
+    // trailing bytes that cannot form a header leave the file partly unread —
+    // only landing exactly on the end counts as a complete walk
+    (out, pos == end)
 }
 
 // header length a box with this content size needs — content beyond the u32

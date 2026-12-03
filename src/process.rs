@@ -3,7 +3,7 @@ use std::ops::Range;
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 
-use crate::boxes::{header_len, parse, write_header, Box, Writer, MAX_BOXES};
+use crate::boxes::{header_len, parse, parse_full, write_header, Box, Writer, MAX_BOXES};
 use crate::meta::{append_moov_with_meta, CoreMeta};
 use crate::Err;
 
@@ -74,8 +74,13 @@ pub fn build(data: &[u8], key: Option<&[u8; 16]>, strict: bool, meta: Option<&Co
 // boxes. Measure mode runs the identical control flow — Writer::Count turns
 // every payload copy into a size add, so the length is exact by construction
 fn walk(data: &[u8], key: Option<&[u8; 16]>, strict: bool, meta: Option<&CoreMeta>, out: &mut Writer<'_>) -> Result<Vec<Job>, Err> {
-    let boxes: Vec<Box> = parse(data, 0, data.len());
-    if boxes.is_empty() || boxes.len() >= MAX_BOXES { return Err(Err::InvalidMp4); }
+    // a partial top-level parse used to be treated as the whole file, so a
+    // truncated input came back as a shorter "successful" output (160KB -> 28B)
+    let (boxes, complete): (Vec<Box>, bool) = parse_full(data, 0, data.len());
+    if boxes.is_empty() || !complete || boxes.len() >= MAX_BOXES { return Err(Err::InvalidMp4); }
+    // a top-level moov is what makes the result playable; without one the
+    // rewrite would emit fragments that no player can attach to a track
+    if !boxes.iter().any(|b| b.is(b"moov")) { return Err(Err::InvalidMp4); }
     let trex_size: Option<u32> = trex_defaults(data, &boxes)
         .and_then(|(_, sz)| if sz == 0 { None } else { Some(sz) });
 
