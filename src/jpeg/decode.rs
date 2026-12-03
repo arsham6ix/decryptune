@@ -327,10 +327,16 @@ pub(crate) fn decode(raw: &[u8]) -> Result<(usize, usize, usize, Vec<u8>), Err> 
                     comps.clear();
                     for c in 0..nc {
                         let b: usize = pos + 8 + c * 3;
+                        // a zero sampling factor is invalid (T.81 allows 1..=4)
+                        // and would divide by zero later: `hmax / hs` in upsample
+                        // picks the resampler. Only hmax/vmax were checked, so a
+                        // component below the maximum slipped through.
+                        let (ch, cv): (usize, usize) = ((raw[b + 1] >> 4) as usize, (raw[b + 1] & 0xF) as usize);
+                        if ch == 0 || cv == 0 { return Err(Err::BadCover); }
                         comps.push(Component {
                             id      : raw[b],
-                            h       : (raw[b + 1] >> 4) as usize,
-                            v       : (raw[b + 1] & 0xF) as usize,
+                            h       : ch,
+                            v       : cv,
                             tq      : (raw[b + 2] & 3) as usize,
                             dc_sel  : 0,
                             ac_sel  : 0,
@@ -463,9 +469,9 @@ pub(crate) fn decode(raw: &[u8]) -> Result<(usize, usize, usize, Vec<u8>), Err> 
         return Ok((w, h, 1, crop(&comps[0].plane, comps[0].plane_w, w, h)));
     }
     // JFIF frame order: Y, Cb, Cr (progressive scans cover comps one at a time)
-    let y: Vec<u8> = upsample(&comps[0].plane, comps[0].plane_w, comps[0].plane_h, comps[0].h, comps[0].v, hmax, vmax, w, h);
-    let cb: Vec<u8> = upsample(&comps[1].plane, comps[1].plane_w, comps[1].plane_h, comps[1].h, comps[1].v, hmax, vmax, w, h);
-    let cr: Vec<u8> = upsample(&comps[2].plane, comps[2].plane_w, comps[2].plane_h, comps[2].h, comps[2].v, hmax, vmax, w, h);
+    let y: Vec<u8> = upsample(&comps[0].plane, comps[0].plane_w, comps[0].plane_h, comps[0].h, comps[0].v, hmax, vmax, w, h).ok_or(Err::BadCover)?;
+    let cb: Vec<u8> = upsample(&comps[1].plane, comps[1].plane_w, comps[1].plane_h, comps[1].h, comps[1].v, hmax, vmax, w, h).ok_or(Err::BadCover)?;
+    let cr: Vec<u8> = upsample(&comps[2].plane, comps[2].plane_w, comps[2].plane_h, comps[2].h, comps[2].v, hmax, vmax, w, h).ok_or(Err::BadCover)?;
     let mut rgb: Vec<u8> = vec![0u8; w * h * 3];
     for i in 0..w * h {
         let (l, b, r): (f32, f32, f32) = (y[i] as f32, cb[i] as f32 - 128.0, cr[i] as f32 - 128.0);
@@ -630,11 +636,12 @@ fn upsample_h2v2(plane: &[u8], pw: usize, ph: usize, w: usize, oh: usize) -> Vec
 
 // dispatch by sampling ratio
 #[allow(clippy::too_many_arguments)]
-fn upsample(plane: &[u8], pw: usize, ph: usize, hs: usize, vs: usize, hmax: usize, vmax: usize, w: usize, oh: usize) -> Vec<u8> {
+pub(super) fn upsample(plane: &[u8], pw: usize, ph: usize, hs: usize, vs: usize, hmax: usize, vmax: usize, w: usize, oh: usize) -> Option<Vec<u8>> {
+    if hs == 0 || vs == 0 { return None } // a zero factor would divide by zero
     let (fx, fy): (usize, usize) = (hmax / hs, vmax / vs);
     match (fx, fy) {
-        (2, 2) => upsample_h2v2(plane, pw, ph, w, oh),
-        (2, 1) => upsample_h2v1(plane, pw, w, oh),
-        _      => upsample_plain(plane, pw, hs, vs, hmax, vmax, w, oh),
+        (2, 2) => Some(upsample_h2v2(plane, pw, ph, w, oh)),
+        (2, 1) => Some(upsample_h2v1(plane, pw, w, oh)),
+        _      => Some(upsample_plain(plane, pw, hs, vs, hmax, vmax, w, oh)),
     }
 }

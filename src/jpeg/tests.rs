@@ -4,6 +4,7 @@
 // pixel test compares against Pillow ground truth saved there as raw RGB.
 // The encoder is validated by self-roundtrip plus a Pillow-decodable dump.
 
+use crate::jpeg::decode::upsample;
 use crate::jpeg::{decode, encode};
 
 // fixture path inside the JPEG_FIXTURES directory — None → tests skip
@@ -34,6 +35,20 @@ fn fixtures() {
             Err(e) => panic!("{p}: {e:?}"),
         }
     }
+}
+
+// The resampler picks its kernel with `hmax / hs`, so a component whose
+// sampling factor is 0 divides by zero — a panic in release too, not just a
+// debug assertion. The SOF parse rejects a zero factor, but the kernel choice
+// is also guarded so a future caller cannot reach the division.
+#[test]
+fn upsample_never_divides_by_zero() {
+    assert!(upsample(&[0u8; 16], 4, 4, 0, 1, 1, 1, 4, 4).is_none(),
+            "hs = 0 must be refused, not divided by");
+    assert!(upsample(&[0u8; 16], 4, 4, 1, 0, 1, 1, 4, 4).is_none(),
+            "vs = 0 must be refused");
+    // a legal factor still resamples
+    assert!(upsample(&[9u8; 16], 4, 4, 1, 1, 1, 1, 4, 4).is_some());
 }
 
 fn base_or_big() -> bool { std::env::var("USE_BIG").is_ok() } // b444/p444 fixtures are 100x80
