@@ -300,15 +300,17 @@ fn patch_durations(out: &mut [u8], per_trak: &[u64], movie: u64) -> Option<()> {
     let moov: Box = *top.iter().find(|b| b.is(b"moov"))?;
     let mut trak_idx: usize = 0;
     for b in parse(out, moov.content_start, moov.end) {
+        // a trak-less child is not ours to patch; both cases are covered by the
+        // walk itself, so no third arm exists
         if b.is(b"mvhd") {
             patch_one(out, &b, 16, 24, movie)?;
-        } else if b.is(b"trak") {
-            let own: u64 = per_trak.get(trak_idx).copied().unwrap_or(movie);
-            trak_idx += 1;
-            for t in parse(out, b.content_start, b.end) {
-                if t.is(b"tkhd") {
-                    patch_one(out, &t, 20, 28, own)?;
-                }
+        }
+        if !b.is(b"trak") { continue }
+        let own: u64 = per_trak.get(trak_idx).copied().unwrap_or(movie);
+        trak_idx += 1;
+        for t in parse(out, b.content_start, b.end) {
+            if t.is(b"tkhd") {
+                patch_one(out, &t, 20, 28, own)?;
             }
         }
     }
