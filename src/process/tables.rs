@@ -113,3 +113,7 @@ pub(super) fn patch_sidx(out: &mut [u8], deltas: &[i64], patches: &[(usize, Vec<
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tables_tests.rs"]
+mod tables_tests;

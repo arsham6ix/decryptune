@@ -250,3 +250,7 @@ pub(super) fn decrypt_job(buf: &mut [u8], job: &Job, key: Option<&[u8; 16]>) -> 
     let corrupt = if !job.encrypted { Some(false) } else if !job.judged { None } else { Some(chi2 < CHI2_CORRUPT_BELOW) };
     FragmentStat { index: 0, encrypted: job.encrypted, bytes: buf.len(), chi2, corrupt }
 }
+
+#[cfg(test)]
+#[path = "chunk_tests.rs"]
+mod chunk_tests;

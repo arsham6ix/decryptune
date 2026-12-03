@@ -1,7 +1,7 @@
 // Chroma resampling and the final row crop. `upsample` returns Option so the
 // kernel choice can never divide by a zero sampling factor.
 
-pub(super) fn crop(plane: &[u8], pw: usize, w: usize, h: usize) -> Vec<u8> {
+pub(in crate::jpeg) fn crop(plane: &[u8], pw: usize, w: usize, h: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(w * h);
     for y in 0..h {
         out.extend_from_slice(&plane[y * pw..y * pw + w]);

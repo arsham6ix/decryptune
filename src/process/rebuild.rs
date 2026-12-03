@@ -136,3 +136,7 @@ fn parse_tenc(data: &[u8], start: usize, end: usize) -> Option<[u8; 16]> {
     kid.copy_from_slice(&data[start + kid_off..start + kid_off + 16]);
     Some(kid)
 }
+
+#[cfg(test)]
+#[path = "rebuild_tests.rs"]
+mod rebuild_tests;
